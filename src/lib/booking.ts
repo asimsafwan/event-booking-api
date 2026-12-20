@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { waitUntil } from "@vercel/functions";
 import { isUniqueViolation, one, query } from "./db";
 import { ApiError, conflict, notFound } from "./http";
+import { enqueueBookingConfirmations } from "./jobs";
 
 export interface BookedRow {
   id: string;
@@ -12,7 +14,14 @@ export interface BookedRow {
 }
 
 export type BookOutcome =
-  | { kind: "booked"; booking: BookedRow; seatsAvailable: number; batchSize: number }
+  | {
+      kind: "booked";
+      booking: BookedRow;
+      seatsAvailable: number;
+      batchSize: number;
+      /** true when the batch already published this booking's confirmation job */
+      confirmationQueued: boolean;
+    }
   | { kind: "replayed"; booking: BookedRow }
   | { kind: "rejected"; error: ApiError };
 
@@ -52,7 +61,7 @@ export async function bookAtomic(
     const row = rows[0];
     if (row) {
       const { seats_available, ...booking } = row;
-      return { kind: "booked", booking, seatsAvailable: seats_available, batchSize: 1 };
+      return { kind: "booked", booking, seatsAvailable: seats_available, batchSize: 1, confirmationQueued: false };
     }
   } catch (err) {
     // Same key seen before: the statement rolled back (no seats taken).
@@ -181,19 +190,48 @@ async function flush(eventId: string, batch: Pending[]) {
   const booked = new Map(result.booked.map((b) => [b.id, b]));
   const seatsLeft = result.seats_available ?? 0;
 
+  // Background Task 1 for the whole batch: one queue message. waitUntil
+  // keeps the instance alive until it is published, after the responses
+  // have gone out. A lost publish is caught by the outbox sweeper.
+  if (booked.size > 0) {
+    const ids = [...booked.keys()];
+    waitUntil(
+      enqueueBookingConfirmations(ids).catch((err) =>
+        console.error(`[bookings] enqueue confirmations for ${ids.length} bookings failed:`, (err as Error).message),
+      ),
+    );
+  }
+
+  // Answer the whole batch with at most one extra query: if the event was
+  // not bookable, look up why once and give every request that answer.
+  let shared: ApiError | null = null;
+  if (!result.bookable) shared = await whyNotBookable(eventId, 0);
+
   await Promise.all(
     batch.map(async (p) => {
       try {
         const row = booked.get(p.id);
         if (row) {
-          p.resolve({ kind: "booked", booking: row, seatsAvailable: seatsLeft, batchSize: batch.length });
-        } else if (result.bookable && seatsLeft >= p.quantity && !p.key) {
+          p.resolve({ kind: "booked", booking: row, seatsAvailable: seatsLeft, batchSize: batch.length, confirmationQueued: true });
+        } else if (p.key) {
+          // maybe a retry of a request that already succeeded
+          p.resolve(await notBooked(eventId, p.userId, p.quantity, p.key));
+        } else if (shared) {
+          p.resolve({ kind: "rejected", error: shared });
+        } else if (seatsLeft >= p.quantity) {
           // Granting is first-come in order, so a large request that did not
           // fit can block smaller ones behind it in the same batch. Those get
           // an exact answer from the single-statement path instead.
           p.resolve(await bookAtomic(eventId, p.userId, p.quantity, p.key));
         } else {
-          p.resolve(await notBooked(eventId, p.userId, p.quantity, p.key));
+          // Not enough seats left: answered from the batch result, no query.
+          p.resolve({
+            kind: "rejected",
+            error: conflict(seatsLeft === 0 ? "Sold out" : `Only ${seatsLeft} seat(s) left`, {
+              seats_available: seatsLeft,
+              requested: p.quantity,
+            }),
+          });
         }
       } catch (err) {
         p.reject(err);

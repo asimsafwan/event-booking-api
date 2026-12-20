@@ -31,8 +31,10 @@ export const TOPICS = {
   eventUpdated: "event-updated",
 } as const;
 
+/** One booking, or every booking a batched statement created at once. */
 export interface BookingConfirmedMessage {
-  bookingId: string;
+  bookingId?: string;
+  bookingIds?: string[];
 }
 export interface EventUpdatedMessage {
   eventUpdateId: string;
@@ -53,23 +55,22 @@ async function publish(topic: string, payload: object, idempotencyKey: string) {
 }
 
 export function enqueueBookingConfirmation(bookingId: string) {
-  return publish(TOPICS.bookingConfirmed, { bookingId }, `booking-confirmed:${bookingId}`);
+  return publish(TOPICS.bookingConfirmed, { bookingIds: [bookingId] }, `booking-confirmed:${bookingId}`);
+}
+
+/**
+ * One message for a whole batch of bookings: a batch of 60 bookings is one
+ * queue message, one consumer invocation and a handful of bulk queries,
+ * instead of 60 of each competing with booking traffic for the database.
+ */
+export function enqueueBookingConfirmations(bookingIds: string[]) {
+  if (bookingIds.length === 1) return enqueueBookingConfirmation(bookingIds[0]);
+  const key = createHash("sha256").update([...bookingIds].sort().join(",")).digest("hex").slice(0, 40);
+  return publish(TOPICS.bookingConfirmed, { bookingIds }, `booking-confirmed:batch:${key}`);
 }
 
 export function enqueueEventUpdated(eventUpdateId: string) {
   return publish(TOPICS.eventUpdated, { eventUpdateId }, `event-updated:${eventUpdateId}`);
-}
-
-// ------------------------------------------------------------------ claims
-
-type ClaimStatus = "sent" | "skipped" | "failed";
-
-async function finish(dedupeKey: string, status: ClaimStatus, extra: { providerId?: string; error?: string } = {}) {
-  await query(
-    `UPDATE email_log SET status = $2, provider_id = COALESCE($3, provider_id), error = $4, updated_at = now()
-     WHERE dedupe_key = $1`,
-    [dedupeKey, status, extra.providerId ?? null, extra.error ?? null],
-  );
 }
 
 // ------------------------------------------------- Task 1: confirmation
@@ -88,54 +89,94 @@ interface BookingRow {
   starts_at: Date;
 }
 
-export async function processBookingConfirmation({ bookingId }: BookingConfirmedMessage) {
-  const b = await one<BookingRow>(
+export async function processBookingConfirmation(msg: BookingConfirmedMessage) {
+  const ids = msg.bookingIds ?? (msg.bookingId ? [msg.bookingId] : []);
+  const { rows: bookings } = await query<BookingRow>(
     `SELECT b.id, b.quantity, b.unit_price_cents,
             u.id AS user_id, u.email, u.name, u.is_synthetic,
             e.id AS event_id, e.title, e.venue, e.starts_at
        FROM bookings b
        JOIN users u ON u.id = b.user_id
        JOIN events e ON e.id = b.event_id
-      WHERE b.id = $1`,
-    [bookingId],
+      WHERE b.id = ANY($1::uuid[])`,
+    [ids],
   );
-  if (!b) return { status: "booking_not_found" as const };
+  const keyOf = (b: BookingRow) => `booking_confirmation:${b.id}`;
 
-  const dedupeKey = `booking_confirmation:${b.id}`;
-  const claim = await one(
+  // Claim every email in one statement. Rows an earlier delivery already
+  // sent (or skipped) are not returned, so they are not sent again.
+  const { rows: claimed } = await query<{ dedupe_key: string }>(
     `INSERT INTO email_log (kind, dedupe_key, recipient, user_id, booking_id, event_id, status)
-     VALUES ('booking_confirmation', $1, $2, $3, $4, $5, 'pending')
+     SELECT 'booking_confirmation', k, r, u::uuid, b::uuid, e::uuid, 'pending'
+       FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS t(k, r, u, b, e)
      ON CONFLICT (dedupe_key) DO UPDATE
        SET attempts = email_log.attempts + 1, status = 'pending', updated_at = now()
        WHERE email_log.status NOT IN ('sent', 'skipped')
-     RETURNING id`,
-    [dedupeKey, b.email, b.user_id, b.id, b.event_id],
+     RETURNING dedupe_key`,
+    [
+      bookings.map(keyOf),
+      bookings.map((b) => b.email),
+      bookings.map((b) => b.user_id),
+      bookings.map((b) => b.id),
+      bookings.map((b) => b.event_id),
+    ],
   );
-  if (!claim) return { status: "already_sent" as const };
+  const claimedKeys = new Set(claimed.map((c) => c.dedupe_key));
+  const todo = bookings.filter((b) => claimedKeys.has(keyOf(b)));
+  const result = { found: bookings.length, already_done: bookings.length - todo.length, sent: 0, skipped: 0 };
 
-  if (b.is_synthetic) {
-    // Load-test users have made-up addresses. Sending to them would bounce
-    // and burn the sender domain's reputation, so the job runs end to end
-    // but stops short of the provider call.
-    await finish(dedupeKey, "skipped", { error: "synthetic load-test user" });
-    return { status: "skipped" as const };
+  // Load-test users have made-up addresses. Sending to them would bounce and
+  // burn the sender domain's reputation, so the job runs end to end but
+  // stops short of the provider call.
+  const synthetic = todo.filter((b) => b.is_synthetic);
+  if (synthetic.length) {
+    await query(
+      `UPDATE email_log SET status = 'skipped', error = 'synthetic load-test user', updated_at = now()
+        WHERE dedupe_key = ANY($1::text[])`,
+      [synthetic.map(keyOf)],
+    );
+    result.skipped = synthetic.length;
   }
 
-  const content = bookingConfirmationEmail({
-    customerName: b.name,
-    bookingId: b.id,
-    quantity: b.quantity,
-    unitPriceCents: b.unit_price_cents,
-    event: { title: b.title, venue: b.venue, starts_at: b.starts_at },
-  });
-  try {
-    const { id } = await sendEmail({ to: b.email, ...content, idempotencyKey: dedupeKey });
-    await finish(dedupeKey, "sent", { providerId: id });
-    return { status: "sent" as const, providerId: id };
-  } catch (err) {
-    await finish(dedupeKey, "failed", { error: (err as Error).message });
-    throw err; // let the queue's retry policy decide
+  const real = todo.filter((b) => !b.is_synthetic);
+  for (let i = 0; i < real.length; i += BATCH_SIZE) {
+    const chunk = real.slice(i, i + BATCH_SIZE);
+    const mails: OutgoingEmail[] = chunk.map((b) => ({
+      to: b.email,
+      idempotencyKey: keyOf(b),
+      ...bookingConfirmationEmail({
+        customerName: b.name,
+        bookingId: b.id,
+        quantity: b.quantity,
+        unitPriceCents: b.unit_price_cents,
+        event: { title: b.title, venue: b.venue, starts_at: b.starts_at },
+      }),
+    }));
+    try {
+      // a single email keeps its own key; a batch gets a key derived from its members
+      const providerIds =
+        mails.length === 1
+          ? [(await sendEmail(mails[0])).id]
+          : await sendEmailBatch(
+              mails,
+              `booking_confirmation:batch:${createHash("sha256").update(chunk.map((b) => b.id).sort().join(",")).digest("hex").slice(0, 32)}`,
+            );
+      await query(
+        `UPDATE email_log AS l SET status = 'sent', provider_id = v.pid, error = NULL, updated_at = now()
+           FROM unnest($1::text[], $2::text[]) AS v(k, pid)
+          WHERE l.dedupe_key = v.k`,
+        [chunk.map(keyOf), chunk.map((_, j) => providerIds[j] ?? null)],
+      );
+      result.sent += chunk.length;
+    } catch (err) {
+      await query(
+        `UPDATE email_log SET status = 'failed', error = $2, updated_at = now() WHERE dedupe_key = ANY($1::text[])`,
+        [chunk.map(keyOf), (err as Error).message],
+      );
+      throw err; // let the queue's retry policy decide; sent chunks are skipped next time
+    }
   }
+  return result;
 }
 
 // ------------------------------------------------ Task 2: update fan-out

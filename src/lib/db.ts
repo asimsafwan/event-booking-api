@@ -27,7 +27,7 @@ export function pool(): Pool {
     if (!connectionString) throw new Error("DATABASE_URL is not set");
     const p = new Pool({
       connectionString: pgUrl(connectionString),
-      max: Number(process.env.DB_POOL_MAX ?? 10),
+      max: Number(process.env.DB_POOL_MAX ?? 5),
       idleTimeoutMillis: 5_000,
       connectionTimeoutMillis: 10_000,
     });

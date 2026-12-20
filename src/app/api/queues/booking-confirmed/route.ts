@@ -6,9 +6,9 @@ import { retryPolicy } from "@/lib/queue-consumer";
 // Invoked by Vercel Queues (topic "booking-confirmed"), see vercel.json.
 export const POST = handleCallback<BookingConfirmedMessage>(
   async (message, metadata) => {
-    const result = await processBookingConfirmation(message);
+    const r = await processBookingConfirmation(message);
     console.log(
-      `[queue] booking-confirmed ${message.bookingId} -> ${result.status} (delivery ${metadata.deliveryCount})`,
+      `[queue] booking-confirmed ${r.found} booking(s): sent=${r.sent} skipped=${r.skipped} already_done=${r.already_done} (delivery ${metadata.deliveryCount})`,
     );
   },
   { retry: retryPolicy, visibilityTimeoutSeconds: 60 },

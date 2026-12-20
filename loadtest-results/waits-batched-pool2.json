@@ -1,0 +1,28 @@
+/home/asimsafwan/Documents/event-booking-api/node_modules/pg/lib/client.js:694
+          Error.captureStackTrace(err)
+                ^
+
+error: server conn crashed?
+    at /home/asimsafwan/Documents/event-booking-api/node_modules/pg/lib/client.js:694:17
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///home/asimsafwan/Documents/event-booking-api/scripts/db-stats.mjs:24:22 {
+  length: 41,
+  severity: 'FATAL',
+  code: '08P01',
+  detail: undefined,
+  hint: undefined,
+  position: undefined,
+  internalPosition: undefined,
+  internalQuery: undefined,
+  where: undefined,
+  schema: undefined,
+  table: undefined,
+  column: undefined,
+  dataType: undefined,
+  constraint: undefined,
+  file: undefined,
+  line: undefined,
+  routine: undefined
+}
+
+Node.js v26.7.0

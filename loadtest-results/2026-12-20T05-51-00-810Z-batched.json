@@ -1,0 +1,40 @@
+{
+  "base": "https://event-booking-api-roan.vercel.app",
+  "at": "2026-12-20T05:51:00.811Z",
+  "results": [
+    {
+      "impl": "batched",
+      "users": 2000,
+      "capacity": 1000,
+      "created": 506,
+      "sold_out": 0,
+      "client_error": 0,
+      "server_error": 1494,
+      "timeout": 0,
+      "network_error": 0,
+      "dropped": 1494,
+      "dropped_pct": 74.7,
+      "seats_booked": 506,
+      "oversold_by": 0,
+      "consistent": true,
+      "p50_ms": 8136,
+      "p95_ms": 17103,
+      "p99_ms": 18030,
+      "max_ms": 18054,
+      "server_p50_ms": 4958,
+      "server_p95_ms": 15116,
+      "db_p50_ms": 0,
+      "db_p95_ms": 4164,
+      "pool_wait_p50_ms": 0,
+      "pool_wait_p95_ms": 38,
+      "batch_avg": 13.2,
+      "batch_max": 64,
+      "wall_ms": 18087,
+      "throughput_rps": 111,
+      "event_id": "51f1636d-b85e-40e1-a12f-adabd89d8a4d",
+      "errors": {
+        "500 {\"error\":{\"code\":\"internal_error\",\"message\":\"Something went wrong\"}}": 1494
+      }
+    }
+  ]
+}

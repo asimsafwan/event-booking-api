@@ -38,12 +38,15 @@ export const POST = route<Ctx>(async (req, ctx) => {
   // Background Task 1. Published after the response is flushed, so the
   // customer never waits on the queue. If the publish fails the sweeper
   // finds a confirmed booking with no email_log row and publishes it again.
+  // (The batched strategy publishes one message for its whole batch.)
   const bookingId = outcome.booking.id;
-  after(() =>
-    enqueueBookingConfirmation(bookingId).catch((err) =>
-      console.error(`[bookings] enqueue confirmation ${bookingId} failed:`, (err as Error).message),
-    ),
-  );
+  if (!outcome.confirmationQueued) {
+    after(() =>
+      enqueueBookingConfirmation(bookingId).catch((err) =>
+        console.error(`[bookings] enqueue confirmation ${bookingId} failed:`, (err as Error).message),
+      ),
+    );
+  }
 
   const res = json(
     {
