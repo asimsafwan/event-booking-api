@@ -217,24 +217,57 @@ PATCH /events/:id ─commit (event + event_updates row)─▶ 200 ─after()─�
 - After each step the harness asks the database for ground truth: seats booked vs. capacity.
 
 ```bash
-LOADTEST_SECRET=... node scripts/loadtest.mjs --base $BASE --impl both --users 100,200,400,800,1600
+LOADTEST_SECRET=... node scripts/loadtest.mjs --base $BASE --impl naive,atomic,batched --users 1000,2000,3000
 ```
 
-`/api/loadtest/setup` creates the event and N synthetic customers in one bulk insert and returns their tokens, so setup does not distort the measurement.
+- `/api/loadtest/setup` creates the event and N synthetic customers in one bulk insert and returns their tokens, so setup does not distort the measurement.
+- Every response carries a `Server-Timing` header (`pool`, `db`, `app`), so client time can be separated from server time.
+- `scripts/db-stats.mjs waits` samples what Postgres backends are waiting on during a run.
+- **Read the server times, not the client times.** The load generator is one laptop in India talking to `iad1` (US East). Opening thousands of TLS connections across that distance adds 1–4 s to every client-side number, whatever the server does.
 
 ### Results
 
-> _Filled in from `loadtest-results/*.json` after the production runs._
+Production deployment, functions in `iad1`, Neon Postgres in the same region. Raw data is in `loadtest-results/`. "Server" is the handler's own time from `Server-Timing`.
 
-| Simultaneous users | Naive: dropped | Naive: oversold | Naive p95 | Optimised: dropped | Optimised: oversold | Optimised p95 |
-|---|---|---|---|---|---|---|
-| … | … | … | … | … | … | … |
+**Round 1: the smallest database (Neon 0.25 CU, 1 GB RAM, `max_connections` 112)**
+
+| Users | Naive | Atomic | Batched |
+|---|---|---|---|
+| 50 | **oversold 2×** (50 tickets for 25 seats) | OK | |
+| 400 | **1.5% dropped**, oversold | | |
+| 500 | **11.2% dropped**, oversold, ~100 req/s | OK, server p50 65 ms | |
+| 3000 | | OK, server p50 **1157 ms**, p95 3104 ms, 524 req/s | OK, server p50 **287 ms**, 771 req/s |
+
+- **Naive:** the drops were Neon's proxy refusing new connections ("Too many database connection attempts are currently ongoing"), and the flood of new connections later ran the database out of memory.
+- **Atomic and batched:** these later hit the same out-of-memory wall on cold bursts, because Neon's file cache takes about 600 MB of the 1 GB. I raised the compute for round 2.
+
+**Round 2: Neon autoscaling 1–2 CU (4–8 GB RAM, `max_connections` 901)**
+
+| Users | Naive | Atomic | Batched |
+|---|---|---|---|
+| 1000 | **oversold by 500**, server p50 2814 ms | OK, p50 77 / p95 300 ms, 405 req/s | OK, p50 929 / p95 2131 ms *(cold start)* |
+| 2000 | **oversold by 1000**, p50 2167 ms, ~256 req/s | OK, p50 522 / p95 1416 ms | OK, p50 747 / p95 1968 ms |
+| 3000 | **7.1% dropped**, oversold by 1288, p95 6054 ms | OK, p50 1579 / p95 3136 ms | OK, p50 943 / p95 2480 ms |
+| 4000 | | OK, p50 398 / p95 1473 ms, 708 req/s | OK, **p50 91 / p95 733 ms**, 898 req/s |
+| 5000 | | OK, p50 601 / p95 2135 ms, 919 req/s | OK, **p50 117 / p95 841 ms, 1132 req/s** |
+| 7500 | | 1 dropped, **p50 2829 / p95 5811 ms, 274 req/s** | OK, **p50 397 / p95 1578 ms, 1074 req/s** |
+| 10000 | | blocked by Vercel's DDoS protection | blocked by Vercel's DDoS protection |
+
+"OK" means no request dropped, nothing oversold, exactly `capacity` seats booked, and `seats_available + seats_booked = capacity`.
+
+**What the numbers say**
+
+1. **Naive is wrong at any load and breaks under load.** It oversells from the very first test: every request "succeeds", even after the event is full. It also drops requests once its per-request connections exceed what the database will accept: from 400 users on the small database, and from 3000 on the bigger one.
+2. **Atomic fixes correctness completely.** It had zero overselling and essentially zero drops up to 7,500 simultaneous users. But sampling `pg_stat_activity` showed the top waits were `Lock:transactionid`, `LWLock:LockManager` and `IPC:SyncRep`: every booking queues on **the one event row's lock** and holds it until its commit is replicated. Server time therefore grows with load (p50 2.8 s at 7,500), and throughput falls from ~900 to ~270 req/s.
+3. **Batched removes that bottleneck.** One lock and one commit cover a whole batch (up to 69 bookings per statement observed), so the lock queue is at most one statement per instance. At 7,500 users it was **7× faster at the median (397 vs 2829 ms), 3.7× faster at p95, and handled 3.9× the throughput**, with zero failures.
+4. **Batching does not help a cold, lightly loaded system.** At 1000–2000 users, on freshly started instances, it was slower than atomic: a request can wait behind its instance's previous batch while batches are still small. It earns its keep exactly when the lock is contended.
+5. **The next ceiling is not this code.** At 10,000 simultaneous connections from one IP, Vercel's automatic DDoS mitigation started answering with a security checkpoint. That is the platform doing its job: real users do not arrive from one address. A distributed load generator (several machines, or Vercel Sandbox in `iad1`) would be needed to go further.
 
 ### Why the naive version breaks
 
 | Problem | Effect under load | Fix |
 |---|---|---|
-| New Postgres connection per request, direct to the database | Each request pays TCP + TLS + SCRAM auth (several round trips). Past Postgres `max_connections`, new connections are refused and requests are **dropped** | One `pg.Pool` per function instance, reused across requests (Fluid Compute), connecting through **Neon's PgBouncer** endpoint, which multiplexes thousands of clients onto a few server connections. `attachDatabasePool` closes idle clients before an instance suspends |
+| New Postgres connection per request, direct to the database | Each request pays TCP + TLS + SCRAM auth (several round trips): server time 1.4 s at 500 users and 2.8 s at 1000, almost all of it connecting. Past what the database accepts, new connections are refused and requests are **dropped** | One `pg.Pool` per function instance, reused across requests (Fluid Compute), connecting through **Neon's PgBouncer** endpoint, which multiplexes thousands of clients onto a few server connections. `attachDatabasePool` closes idle clients before an instance suspends |
 | Check-then-act (`SELECT` → check in JS → absolute `UPDATE`) | Concurrent requests read the same seat count: **overselling** and lost updates | The single conditional `UPDATE ... WHERE seats_available >= qty` |
 | 4 sequential round trips, no transaction | Long time per request means fewer requests per connection; a crash leaves half-written state | 1 round trip, one atomic statement |
 | Email sent inline | The request takes as long as the email provider; provider rate limits (429) turn into lost emails | Durable queue with retries, published after the response |
@@ -281,9 +314,22 @@ BASE_URL=http://localhost:3000 LOADTEST_SECRET=dev npm test
 
 ## What I would do next
 
-- **One very hot event** (100k+ buyers in seconds): put a Redis/Upstash token counter in front of Postgres, or a virtual waiting room. Then only requests holding a token reach the row lock.
-- **Seat holds with expiry** ("reserved for 10 minutes") once payments exist: `bookings.status = held` plus a delayed queue message that releases unpaid holds.
-- **Rate limiting** on auth and booking endpoints (per IP and per user), and Vercel BotID on booking.
-- **Refresh tokens** plus revocation.
-- **Email verification.**
-- **Dead-letter view** for `failed` emails.
+**Throughput on one very hot event, in the order I would try them:**
+
+- **Sharded inventory.** Split an event's seats into K counter rows (e.g. 16) and book with `FOR UPDATE SKIP LOCKED` on any row that has seats. That gives K independent lock queues instead of one. I chose batching first because it keeps the data model unchanged.
+- **A Redis/Upstash token gate** in front of Postgres: `DECR` a seat counter in memory, and only requests that won a token touch the database. Sold-out requests then cost no database work at all.
+- **A virtual waiting room** for flash sales, admitting buyers at the rate the database can absorb.
+- **Considered and rejected:** `synchronous_commit = off` would shorten how long each commit holds the lock, but a crash could lose bookings customers were already told about.
+
+**Platform:**
+
+- A distributed load generator, to measure past one IP's DDoS limit.
+- Neon read replicas, or CDN caching of `GET /api/events`, so browsing never competes with booking.
+
+**Product:**
+
+- Seat holds with expiry ("reserved for 10 minutes") once payments exist: `bookings.status = held` plus a delayed queue message that releases unpaid holds.
+- Rate limiting on auth and booking endpoints (per IP and per user), and Vercel BotID on booking.
+- Refresh tokens plus revocation.
+- Email verification.
+- A dead-letter view for `failed` emails.
