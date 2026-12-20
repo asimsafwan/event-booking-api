@@ -5,6 +5,7 @@
  *   node scripts/loadtest.mjs --base https://<app> --impl naive --users 100,200,400
  *   node scripts/loadtest.mjs --base https://<app> --impl both  --users 250,500,1000,2000
  *   add --verbose for server/db/pool timings and batch sizes on every step
+ *   add --stepwise to wait for Enter between steps (for presenting)
  *
  * For every step it creates a fresh event with capacity = users / 2 (so
  * exactly half the requests should succeed and half should get a clean
@@ -20,6 +21,7 @@
 import { Agent, fetch } from "undici";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { lookup as dnsLookup } from "node:dns";
+import { createInterface } from "node:readline/promises";
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => {
@@ -38,6 +40,7 @@ const IMPLS = String(ALIASES[args.impl] ?? args.impl ?? "batched")
 const STEPS = String(args.users ?? "100").split(",").map(Number);
 const TIMEOUT_MS = Number(args.timeout ?? 30_000);
 const VERBOSE = args.verbose === "true";
+const STEPWISE = args.stepwise === "true";
 const paint = (text, color) => (process.stdout.isTTY ? `\x1b[${color}m${text}\x1b[0m` : text);
 
 // One row per step: the table to point at in the video.
@@ -237,7 +240,15 @@ for (const users of STEPS) {
     } catch (err) {
       console.log(`setup failed: ${err.message} ${err.cause?.code ?? ""} ${err.cause?.message ?? ""}`);
     }
-    await new Promise((r) => setTimeout(r, Number(args.pause ?? 3000))); // let connections drain between steps
+    const isLast = users === STEPS[STEPS.length - 1] && impl === IMPLS[IMPLS.length - 1];
+    if (STEPWISE && !isLast) {
+      // --stepwise: wait for Enter so each step can be explained before the next one starts.
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      await rl.question(paint("            press Enter for the next step ", 90));
+      rl.close();
+    } else {
+      await new Promise((r) => setTimeout(r, Number(args.pause ?? 3000))); // let connections drain between steps
+    }
   }
 }
 
