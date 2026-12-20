@@ -34,6 +34,9 @@ export class RetryableEmailError extends Error {
   }
 }
 
+/** The provider refused this one recipient (e.g. no such mailbox). Other emails can still go out. */
+export class RecipientRejectedError extends Error {}
+
 /**
  * Thrown when a batch was only partly sent (SMTP sends one message at a
  * time). providerIds[i] is set for every email that did go out, so the
@@ -75,12 +78,14 @@ export async function sendEmailBatch(mails: OutgoingEmail[], idempotencyKey: str
     try {
       ids[i] = (await smtpSend(mails[i])).id;
     } catch (err) {
-      if (!(err instanceof RetryableEmailError)) {
-        console.error(`[email] permanent failure for one recipient: ${(err as Error).message}`);
-        continue; // record it as failed and keep going
+      if (err instanceof RecipientRejectedError) {
+        console.error(`[email] recipient rejected: ${err.message}`);
+        continue; // only this address is bad: record it as failed and keep going
       }
+      // anything else (bad credentials, provider down, rate limit) affects
+      // every email: stop and let the queue retry the rest later
       if (ids.every((id) => id === null)) throw err;
-      throw new PartialBatchError(err, ids);
+      throw new PartialBatchError(err as Error, ids);
     }
   }
   return ids;
@@ -136,8 +141,15 @@ function classifySmtp(err: Error & { responseCode?: number; code?: string }): Er
   // Gmail's sending quota answers 550 5.4.5: retryable, but not soon
   if (/5\.4\.5|daily user sending limit/i.test(err.message)) return new RetryableEmailError(msg, 3600);
   if (code === 0) return new RetryableEmailError(msg, 30);
-  if (code === 535) transport = null; // bad credentials: rebuild after the env is fixed
-  return new Error(msg); // 5xx: bad address, auth failure... retrying will not help
+  // bad credentials or auth required: a configuration problem, not this
+  // email's fault. Retry slowly so mail goes out once the config is fixed.
+  if (code === 535 || code === 534 || code === 530) {
+    transport = null;
+    return new RetryableEmailError(msg, 300);
+  }
+  // mailbox unavailable / not found / bad address: only this recipient
+  if ([550, 551, 552, 553].includes(code)) return new RecipientRejectedError(msg);
+  return new Error(msg);
 }
 
 // -------------------------------------------------------------- Resend
