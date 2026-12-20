@@ -1,5 +1,14 @@
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import { attachDatabasePool } from "@vercel/functions";
+import { addPoolWait, timeDb } from "./timing";
+
+/**
+ * Neon's URLs say sslmode=require, which pg already treats as verify-full
+ * (and warns about on every connection). Say verify-full explicitly.
+ */
+export function pgUrl(url: string): string {
+  return url.replace(/sslmode=(prefer|require|verify-ca)\b/, "sslmode=verify-full");
+}
 
 /**
  * One pool per function instance. Fluid Compute reuses an instance across
@@ -17,7 +26,7 @@ export function pool(): Pool {
     const connectionString = process.env.DATABASE_URL;
     if (!connectionString) throw new Error("DATABASE_URL is not set");
     const p = new Pool({
-      connectionString,
+      connectionString: pgUrl(connectionString),
       max: Number(process.env.DB_POOL_MAX ?? 10),
       idleTimeoutMillis: 5_000,
       connectionTimeoutMillis: 10_000,
@@ -35,7 +44,16 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   text: string,
   params: unknown[] = [],
 ) {
-  return pool().query<T>(text, params);
+  return timeDb(async () => {
+    const t0 = performance.now();
+    const client = await pool().connect();
+    addPoolWait(performance.now() - t0);
+    try {
+      return await client.query<T>(text, params);
+    } finally {
+      client.release();
+    }
+  });
 }
 
 export async function one<T extends QueryResultRow = QueryResultRow>(
@@ -47,7 +65,7 @@ export async function one<T extends QueryResultRow = QueryResultRow>(
 }
 
 export async function tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await pool().connect();
+  const client = await timeDb(() => pool().connect());
   try {
     await client.query("BEGIN");
     const result = await fn(client);

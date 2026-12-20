@@ -1,6 +1,7 @@
 import { ZodError, type ZodType } from "zod";
 import { connection } from "next/server";
 import { unstable_rethrow } from "next/navigation";
+import { serverTiming, withTimings } from "./timing";
 
 export class ApiError extends Error {
   constructor(
@@ -58,15 +59,20 @@ function errorResponse(err: unknown) {
  * prerendered at build time and served as a static file.
  */
 export function route<C>(handler: (req: Request, ctx: C) => Promise<Response>) {
-  return async (req: Request, ctx: C) => {
-    try {
-      await connection();
-      return await handler(req, ctx);
-    } catch (err) {
-      unstable_rethrow(err); // let Next's own control-flow errors through
-      return errorResponse(err);
-    }
-  };
+  return (req: Request, ctx: C) =>
+    withTimings(async () => {
+      const started = performance.now();
+      let res: Response;
+      try {
+        await connection();
+        res = await handler(req, ctx);
+      } catch (err) {
+        unstable_rethrow(err); // let Next's own control-flow errors through
+        res = errorResponse(err);
+      }
+      res.headers.set("server-timing", serverTiming(performance.now() - started));
+      return res;
+    });
 }
 
 export async function parseBody<T>(req: Request, schema: ZodType<T>): Promise<T> {

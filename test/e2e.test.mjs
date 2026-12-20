@@ -173,7 +173,7 @@ test("event update queues a notification; no-op update does not", async () => {
   assert.equal(bookCancelled.status, 409);
 });
 
-test("concurrent bookings never oversell (optimized endpoint)", { skip: !process.env.LOADTEST_SECRET }, async () => {
+for (const strategy of ["batched", "atomic"]) test(`concurrent bookings never oversell (${strategy})`, { skip: !process.env.LOADTEST_SECRET }, async () => {
   const users = 60;
   const setup = await call("POST", "/api/loadtest/setup", {
     headers: { "x-loadtest-secret": process.env.LOADTEST_SECRET },
@@ -182,7 +182,10 @@ test("concurrent bookings never oversell (optimized endpoint)", { skip: !process
   assert.equal(setup.status, 201, JSON.stringify(setup.body));
   const results = await Promise.all(
     setup.body.tokens.map((t) =>
-      call("POST", `/api/events/${setup.body.event_id}/bookings`, { token: t, body: { quantity: 1 } }),
+      call("POST", `/api/events/${setup.body.event_id}/bookings${strategy === "atomic" ? "?strategy=atomic" : ""}`, {
+        token: t,
+        body: { quantity: 1 },
+      }),
     ),
   );
   const created = results.filter((r) => r.status === 201).length;
@@ -194,4 +197,27 @@ test("concurrent bookings never oversell (optimized endpoint)", { skip: !process
   });
   assert.equal(report.body.oversold_by, 0);
   assert.equal(report.body.consistent, true);
+});
+
+test("mixed quantities + idempotency keys in one burst never oversell", { skip: !process.env.LOADTEST_SECRET }, async () => {
+  const secret = { "x-loadtest-secret": process.env.LOADTEST_SECRET };
+  const setup = await call("POST", "/api/loadtest/setup", { headers: secret, body: { users: 40, capacity: 25, label: "e2e mixed" } });
+  assert.equal(setup.status, 201);
+  const url = `/api/events/${setup.body.event_id}/bookings`;
+  // every user sends the same request twice with the same key: a client retry
+  const results = await Promise.all(
+    setup.body.tokens.flatMap((t, i) => {
+      const body = { quantity: (i % 3) + 1 };
+      const headers = { "idempotency-key": `burst-${i}` };
+      return [call("POST", url, { token: t, body, headers }), call("POST", url, { token: t, body, headers })];
+    }),
+  );
+  for (const r of results) assert.ok([200, 201, 409].includes(r.status), `${r.status} ${JSON.stringify(r.body)}`);
+  const created = results.filter((r) => r.status === 201);
+  const ids = new Set(created.map((r) => r.body.booking.id));
+  assert.equal(ids.size, created.length, "no duplicate bookings");
+  const report = await call("GET", `/api/loadtest/report?event_id=${setup.body.event_id}`, { headers: secret });
+  assert.equal(report.body.oversold_by, 0);
+  assert.equal(report.body.consistent, true);
+  assert.ok(report.body.confirmed_bookings <= 40, "at most one booking per user despite duplicate requests");
 });

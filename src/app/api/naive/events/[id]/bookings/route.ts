@@ -1,4 +1,6 @@
 import { Client } from "pg";
+import { pgUrl } from "@/lib/db";
+import { timeDb } from "@/lib/timing";
 import { requireRole } from "@/lib/auth";
 import { assertUuid, conflict, json, notFound, parseBody, route } from "@/lib/http";
 import { createBookingSchema } from "@/lib/validation";
@@ -32,12 +34,14 @@ export const POST = route<Ctx>(async (req, ctx) => {
   const { quantity } = await parseBody(req, createBookingSchema);
 
   const client = new Client({
-    connectionString: process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL,
+    connectionString: pgUrl(process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL ?? ""),
     connectionTimeoutMillis: 10_000,
   });
-  await client.connect();
+  // every round trip below is timed, connection setup included
+  const q = (text: string, params: unknown[]) => timeDb(() => client.query(text, params));
+  await timeDb(() => client.connect());
   try {
-    const { rows } = await client.query(
+    const { rows } = await q(
       `SELECT id, title, venue, starts_at, seats_available, price_cents, status FROM events WHERE id = $1`,
       [eventId],
     );
@@ -46,17 +50,17 @@ export const POST = route<Ctx>(async (req, ctx) => {
     if (event.status !== "published") throw conflict("This event has been cancelled");
     if (event.seats_available < quantity) throw conflict("Sold out");
 
-    const { rows: b } = await client.query(
+    const { rows: b } = await q(
       `INSERT INTO bookings (event_id, user_id, quantity, unit_price_cents)
        VALUES ($1, $2, $3, $4) RETURNING id, event_id, quantity, unit_price_cents, status, created_at`,
       [eventId, user.id, quantity, event.price_cents],
     );
-    await client.query(`UPDATE events SET seats_available = $1 WHERE id = $2`, [
+    await q(`UPDATE events SET seats_available = $1 WHERE id = $2`, [
       event.seats_available - quantity,
       eventId,
     ]);
 
-    const { rows: u } = await client.query(`SELECT email, name, is_synthetic FROM users WHERE id = $1`, [user.id]);
+    const { rows: u } = await q(`SELECT email, name, is_synthetic FROM users WHERE id = $1`, [user.id]);
     let emailStatus = "skipped (synthetic load-test user)";
     if (!u[0].is_synthetic) {
       try {

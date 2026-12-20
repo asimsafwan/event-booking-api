@@ -107,7 +107,15 @@ email_log(id, kind, dedupe_key UNIQUE, recipient, status pending|sent|skipped|fa
 
 ## Booking: how overselling is prevented
 
-The optimised endpoint is **one SQL statement and one round trip**:
+Three booking implementations live side by side, so the stress test can compare them on the same deployment and database:
+
+| | Endpoint | Idea |
+|---|---|---|
+| **naive** | `POST /api/naive/events/:id/bookings` | the first-pass baseline (below) |
+| **atomic** | `POST /api/events/:id/bookings?strategy=atomic` | one atomic SQL statement per booking |
+| **batched** (default) | `POST /api/events/:id/bookings` | request coalescing: many bookings per statement |
+
+### Atomic: one statement per booking
 
 ```sql
 WITH seat AS (
@@ -121,10 +129,34 @@ SELECT id, $user, $qty, price_cents, $key FROM seat
 RETURNING ...
 ```
 
-- The `UPDATE` holds the event's row lock for microseconds. Concurrent buyers queue on that lock, and each one re-checks `seats_available >= qty` against the latest committed value. Overselling is impossible, with no `SELECT ... FOR UPDATE`, no transaction round trips and no application lock.
-- If no row comes back, a second query runs **only on that failure path** to say why: not found, cancelled, started, or sold out.
-- **Idempotency-Key:** a client that times out can retry with the same key and gets the original booking back (`200`, `"replayed": true`) instead of paying twice. A partial unique index on `(user_id, idempotency_key)` enforces it. A duplicate makes the whole statement roll back, so it takes no seats.
-- Cancelling a booking returns its seats in the same kind of single statement.
+- The `UPDATE` takes the event row's lock. Concurrent buyers queue on it, and each re-checks `seats_available >= qty` against the latest committed value, so overselling is impossible.
+- It needs no `SELECT ... FOR UPDATE` round trip and no application lock.
+
+### Batched: request coalescing (group commit)
+
+The atomic version is correct, but every booking for one popular event takes **the same row lock** and has to **commit** before the next one can go. The stress test showed that this hot row is the bottleneck (see [results](#results)).
+
+The batched strategy (`src/lib/booking.ts`) removes the bottleneck:
+
+- Fluid Compute sends many concurrent requests to the same function instance. For each event, an instance keeps **at most one booking statement in flight**.
+- Requests that arrive while that statement runs wait in a small in-memory queue. The next statement books all of them together (up to 250):
+  1. lock the event row once (`FOR UPDATE`);
+  2. grant requests in arrival order while seats remain (a running `sum() OVER (ORDER BY ord)`);
+  3. insert every granted booking, then decrement the counter by the total;
+  4. commit once.
+- **N bookings cost one lock, one round trip and one commit instead of N.** The database's lock queue is at most one statement per function instance, not one per customer.
+- **Correctness is unchanged.** Every statement still runs under the event's row lock, so instances are serialised against each other and seats cannot be oversold.
+- **No added latency at low load.** A request that finds nothing in flight is sent at once. Batches only form when there is a queue anyway.
+- **Edge cases:**
+  - *Fairness:* granting is first-come within a batch, so a 3-ticket request that does not fit could block a 1-ticket request behind it. Requests refused while seats remain are therefore re-tried on the atomic path, which gives an exact answer.
+  - *Idempotency:* keys are handled with `ON CONFLICT DO NOTHING`, and the counter is decremented by what was actually inserted. A duplicate key never fails the whole batch.
+  - *Response mapping:* booking ids are generated in the app, so each waiting request gets its own row back.
+
+### Both strategies
+
+- If a request gets no seats, a second query runs **only on that failure path** to say why: not found, cancelled, started, or sold out.
+- **Idempotency-Key:** a client that times out can retry with the same key and gets the original booking back (`200`, `"replayed": true`) instead of paying twice. A partial unique index on `(user_id, idempotency_key)` enforces it.
+- Cancelling a booking returns its seats in one atomic statement.
 
 **The naive baseline** (`src/app/api/naive/...`) is what a first-pass LLM implementation usually looks like. I kept it so the improvement can be measured. Its problems:
 
