@@ -1,36 +1,252 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Event Booking API
 
-## Getting Started
+Backend APIs for an event booking system. Organizers create and manage events; customers browse them and book tickets. Booking confirmations and event-change notices are sent as real emails by background jobs on a durable queue.
 
-First, run the development server:
+- **Live:** `https://<deployment-url>` (endpoint index at `/`)
+- **Stack:** Next.js 16 route handlers on Vercel (Node.js, Fluid Compute) · Neon Postgres · Vercel Queues · Resend
+
+---
+
+## Contents
+
+1. [Quick start](#quick-start)
+2. [API](#api)
+3. [Roles and access control](#roles-and-access-control)
+4. [Data model](#data-model)
+5. [Booking: how overselling is prevented](#booking-how-overselling-is-prevented)
+6. [Background jobs](#background-jobs)
+7. [Performance: stress test and optimisation](#performance-stress-test-and-optimisation)
+8. [Design decisions and trade-offs](#design-decisions-and-trade-offs)
+9. [Running locally](#running-locally)
+10. [What I would do next](#what-i-would-do-next)
+
+---
+
+## Quick start
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+BASE=https://<deployment-url>
+
+# 1. an organizer creates an event
+ORG=$(curl -s $BASE/api/auth/signup -H 'content-type: application/json' \
+  -d '{"name":"Olivia","email":"olivia@example.com","password":"correct horse","role":"organizer"}' | jq -r .token)
+
+EVENT=$(curl -s $BASE/api/events -H "authorization: Bearer $ORG" -H 'content-type: application/json' \
+  -d '{"title":"Jazz Night","venue":"Blue Hall","starts_at":"2027-03-01T19:00:00Z","capacity":100,"price_cents":2500}' | jq -r .event.id)
+
+# 2. a customer books 2 tickets -> confirmation email arrives
+CUS=$(curl -s $BASE/api/auth/signup -H 'content-type: application/json' \
+  -d '{"name":"Carl","email":"<your inbox>","password":"correct horse","role":"customer"}' | jq -r .token)
+
+curl -s $BASE/api/events/$EVENT/bookings -H "authorization: Bearer $CUS" \
+  -H 'content-type: application/json' -H 'idempotency-key: carl-1' -d '{"quantity":2}'
+
+# 3. the organizer moves the venue -> every booked customer is emailed
+curl -s -X PATCH $BASE/api/events/$EVENT -H "authorization: Bearer $ORG" \
+  -H 'content-type: application/json' -d '{"venue":"Grand Hall"}'
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## API
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+All bodies are JSON. Authenticated calls send `Authorization: Bearer <token>` (from signup or login). Errors have one shape: `{ "error": { "code", "message", "details?" } }`.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Method | Path | Who | What |
+|---|---|---|---|
+| POST | `/api/auth/signup` | public | `{name, email, password, role}` → `{user, token}` |
+| POST | `/api/auth/login` | public | `{email, password}` → `{user, token}` |
+| GET | `/api/me` | signed in | the token's user |
+| GET | `/api/events` | public | upcoming events; `?q=&from=&to=&limit=&cursor=` |
+| GET | `/api/events/:id` | public | one event |
+| POST | `/api/events` | organizer | create |
+| PATCH | `/api/events/:id` | organizer, owner | update; **triggers Task 2** |
+| DELETE | `/api/events/:id` | organizer, owner | cancel (soft); **triggers Task 2** |
+| GET | `/api/organizer/events` | organizer | my events, including cancelled and past |
+| GET | `/api/events/:id/bookings` | organizer, owner | who booked + a seat-consistency summary |
+| POST | `/api/events/:id/bookings` | customer | book `{quantity: 1-10}`, optional `Idempotency-Key` header; **triggers Task 1** |
+| GET | `/api/bookings` | customer | my bookings, with each confirmation email's status |
+| GET | `/api/bookings/:id` | customer, owner | one booking and every email sent about it |
+| DELETE | `/api/bookings/:id` | customer, owner | cancel; seats go back on sale |
+| POST | `/api/naive/events/:id/bookings` | customer | **the baseline booking implementation**, kept only for the stress test |
+| GET | `/api/health` | public | database round-trip check |
 
-## Learn More
+Status codes: `201` created, `401` no/invalid token, `403` wrong role or not your event, `404` not found (also for someone else's booking, so ids cannot be probed), `409` sold out / cancelled / started / capacity below sold seats, `422` validation failed.
 
-To learn more about Next.js, take a look at the following resources:
+Internal routes: `/api/queues/*` (queue consumers, only Vercel can invoke them), `/api/cron/sweep` (needs `CRON_SECRET`), `/api/loadtest/*` (disabled unless `LOADTEST_SECRET` is set, and then requires it).
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Roles and access control
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- **Two roles, fixed at signup:** `organizer` or `customer`. One account has one role, which keeps every permission check a single comparison. Someone who needs both uses two accounts.
+- **Stateless JWT (HS256, 12 h).** The token carries `sub` and `role`, so checking the role costs no database query. That matters most on the booking hot path, which runs one SQL statement in total.
+- **Two layers of checks:**
+  1. **Role**: `requireRole(req, "organizer")` at the top of the handler gives `401` or `403` before any work is done.
+  2. **Ownership**: organizer writes lock the event row and check `organizer_id = token.sub`. Customer reads filter by `user_id = token.sub`.
+- **Browsing is public,** because a catalogue that needs a login to view is unusual. Every write needs a token.
+- **Passwords** are hashed with bcrypt (cost 10). Login compares against a dummy hash when the email is unknown, so response time does not reveal which emails have accounts.
+- **Trade-off:** a JWT cannot be revoked before it expires. With a 12 h lifetime and no admin role, I accepted that. A denylist or short-lived token plus refresh token would be the next step.
 
-## Deploy on Vercel
+## Data model
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```
+users(id, email UNIQUE(lower), name, password_hash, role, is_synthetic)
+events(id, organizer_id → users, title, description, venue, starts_at, ends_at,
+       capacity, seats_available CHECK (0 <= seats_available <= capacity),
+       price_cents, status published|cancelled, version)
+bookings(id, event_id → events, user_id → users, quantity 1-10, unit_price_cents,
+         status confirmed|cancelled, idempotency_key UNIQUE per user)
+event_updates(id, event_id, version, changes jsonb, dispatched_at)   -- outbox + audit
+email_log(id, kind, dedupe_key UNIQUE, recipient, status pending|sent|skipped|failed,
+          provider_id, error, attempts)                              -- job idempotency
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- **`seats_available` is stored, not computed with `capacity - SUM(bookings)`.** Booking then touches one row with a constant-time check, instead of aggregating every booking under a lock. A `CHECK` constraint backs it up.
+- **`unit_price_cents` is copied onto the booking,** so a later price change does not rewrite what customers paid.
+- **Money is integer cents,** never floating point.
+- **Cancellation is soft** for both events and bookings, keeping history and letting customers be told about it.
+- **Indexes match the queries:** a partial index for listing upcoming published events, `(user_id, created_at)` for "my bookings", and a partial unique index for idempotency keys.
+- **`db/schema.sql` is idempotent** and runs on every build (`npm run build`). For a project this size, that is simpler than a migration framework.
+
+## Booking: how overselling is prevented
+
+The optimised endpoint is **one SQL statement and one round trip**:
+
+```sql
+WITH seat AS (
+  UPDATE events SET seats_available = seats_available - $qty
+   WHERE id = $event AND status = 'published' AND starts_at > now()
+     AND seats_available >= $qty                -- check and decrement are atomic
+  RETURNING id, price_cents, seats_available
+)
+INSERT INTO bookings (event_id, user_id, quantity, unit_price_cents, idempotency_key)
+SELECT id, $user, $qty, price_cents, $key FROM seat
+RETURNING ...
+```
+
+- The `UPDATE` holds the event's row lock for microseconds. Concurrent buyers queue on that lock, and each one re-checks `seats_available >= qty` against the latest committed value. Overselling is impossible, with no `SELECT ... FOR UPDATE`, no transaction round trips and no application lock.
+- If no row comes back, a second query runs **only on that failure path** to say why: not found, cancelled, started, or sold out.
+- **Idempotency-Key:** a client that times out can retry with the same key and gets the original booking back (`200`, `"replayed": true`) instead of paying twice. A partial unique index on `(user_id, idempotency_key)` enforces it. A duplicate makes the whole statement roll back, so it takes no seats.
+- Cancelling a booking returns its seats in the same kind of single statement.
+
+**The naive baseline** (`src/app/api/naive/...`) is what a first-pass LLM implementation usually looks like. I kept it so the improvement can be measured. Its problems:
+
+1. A new direct Postgres connection per request.
+2. `SELECT`, check in JavaScript, `INSERT`, then `UPDATE seats_available = <absolute value>`. That is a check-then-act race and a lost update.
+3. No transaction.
+4. The email is sent inline, so the customer waits for the email provider, and a failure is never retried.
+
+## Background jobs
+
+**Queue choice: Vercel Queues.**
+
+- It is durable, at-least-once, with automatic retries, and runs in the same deployment with no separate worker to operate.
+- Consumers are ordinary route handlers that Vercel invokes when a message arrives (push mode), so they scale on their own.
+
+```
+POST /bookings ─commit─▶ response 201 ─after()─▶ send("booking-confirmed", {bookingId})
+                                                          │
+                                   Vercel Queues ─push─▶ /api/queues/booking-confirmed ─▶ Resend
+PATCH /events/:id ─commit (event + event_updates row)─▶ 200 ─after()─▶ send("event-updated", {eventUpdateId})
+                                   Vercel Queues ─push─▶ /api/queues/event-updated ─▶ Resend batch API
+```
+
+**Task 1: booking confirmation.** A real email through Resend, with the event, date, venue, ticket count, total and booking id.
+
+**Task 2: event update notification.** On any real change (no-op patches send nothing) or a cancellation:
+
+- An `event_updates` row stores the field-by-field diff.
+- The consumer pages through every customer holding a confirmed booking, 500 at a time, so memory stays flat however many people booked.
+- Each customer gets a "was → now" email. The emails go out through **Resend's batch API, 100 per HTTP call**, so 1,000 customers cost 10 requests, not 1,000.
+
+**Reliability:**
+
+- **Messages carry ids, not data.** The consumer reads the current database state, so a delayed retry never sends stale details.
+- **Exactly-once emails on an at-least-once queue:**
+  - Before sending, the consumer claims a row in `email_log` under a unique `dedupe_key` (`booking_confirmation:<id>`, `event_updated:<update>:<user>`).
+  - A redelivered message finds the row already `sent` and does nothing.
+  - Resend's own `Idempotency-Key` covers the narrow gap where the email went out but the `sent` update did not.
+- **Retries:**
+  - Rate limits (429) and provider errors (5xx) retry after the provider's hint, plus jitter.
+  - Other errors back off exponentially from 10 s up to 10 min.
+  - After 8 deliveries the message is acknowledged and the `failed` row stays for follow-up, so a poison message cannot loop forever.
+- **Nothing is lost if a publish fails (outbox pattern):**
+  - The job is published after the response is sent, using `after()`, so the customer never waits on the queue.
+  - If that publish is lost, the database still records it: a confirmed booking with no `email_log` row, or an `event_updates` row with `dispatched_at IS NULL`.
+  - `/api/cron/sweep` re-publishes those. The queue's idempotency key makes a double publish harmless.
+- **Email status is visible in the API:** `GET /api/bookings` shows each confirmation as `queued`, `sent` or `failed`, and `GET /api/bookings/:id` lists every email.
+- **Load-test users are never emailed.** They are flagged `is_synthetic` and have `.invalid` addresses. Their jobs run end to end but stop before the provider call (`status = skipped`), because mailing thousands of made-up addresses would bounce and damage the sender domain.
+
+## Performance: stress test and optimisation
+
+**Scenario.** N customers press "book 1 ticket" at the same instant on one event that has N/2 seats.
+
+- A correct system returns exactly N/2 `201` responses and N/2 `409 sold out` responses, drops nothing, and books exactly `capacity` seats.
+- **Dropped** = 5xx, timeout (30 s) or connection error. `409` is a correct answer, not a failure.
+- After each step the harness asks the database for ground truth: seats booked vs. capacity.
+
+```bash
+LOADTEST_SECRET=... node scripts/loadtest.mjs --base $BASE --impl both --users 100,200,400,800,1600
+```
+
+`/api/loadtest/setup` creates the event and N synthetic customers in one bulk insert and returns their tokens, so setup does not distort the measurement.
+
+### Results
+
+> _Filled in from `loadtest-results/*.json` after the production runs._
+
+| Simultaneous users | Naive: dropped | Naive: oversold | Naive p95 | Optimised: dropped | Optimised: oversold | Optimised p95 |
+|---|---|---|---|---|---|---|
+| … | … | … | … | … | … | … |
+
+### Why the naive version breaks
+
+| Problem | Effect under load | Fix |
+|---|---|---|
+| New Postgres connection per request, direct to the database | Each request pays TCP + TLS + SCRAM auth (several round trips). Past Postgres `max_connections`, new connections are refused and requests are **dropped** | One `pg.Pool` per function instance, reused across requests (Fluid Compute), connecting through **Neon's PgBouncer** endpoint, which multiplexes thousands of clients onto a few server connections. `attachDatabasePool` closes idle clients before an instance suspends |
+| Check-then-act (`SELECT` → check in JS → absolute `UPDATE`) | Concurrent requests read the same seat count: **overselling** and lost updates | The single conditional `UPDATE ... WHERE seats_available >= qty` |
+| 4 sequential round trips, no transaction | Long time per request means fewer requests per connection; a crash leaves half-written state | 1 round trip, one atomic statement |
+| Email sent inline | The request takes as long as the email provider; provider rate limits (429) turn into lost emails | Durable queue with retries, published after the response |
+| Functions far from the database | Every round trip crosses regions | Functions pinned to `iad1`, the same AWS region as the database |
+
+## Design decisions and trade-offs
+
+- **Next.js route handlers, not Express.** The work is all in the handlers and SQL. Next.js on Vercel gives zero-config deployment, Fluid Compute instance reuse (which the connection pool depends on), `after()` for post-response work, and first-class Vercel Queues consumers. I used no React beyond a one-page endpoint index.
+- **Raw SQL with `pg`, not an ORM.** The key correctness property, atomic seat decrement in one statement, is clearest and fastest as hand-written SQL. Every query is parameterised.
+- **Postgres, not Redis, for seat inventory.** A Redis `DECR` counter is faster, but it becomes a second source of truth that has to be reconciled with the bookings table. One conditional `UPDATE` in Postgres is correct by construction and fast enough (see results). Redis is the next step if one hot event needs more throughput (see below).
+- **Vercel Queues, not BullMQ or Redis.** BullMQ needs a long-running worker process and a Redis instance. Vercel Queues is managed and durable, and pushes to serverless consumers that scale to zero. Being in public beta is the main risk; the outbox sweeper covers lost publishes.
+- **Resend.** Simple API, batch sends of up to 100 emails, native idempotency keys, and a verified sending domain I already had.
+- **Validation with Zod** at every boundary. Unknown fields on `PATCH` are rejected (`.strict()`), so typos do not silently do nothing.
+- **Keyset pagination** on event listing (`(starts_at, id)` cursor), so deep pages cost the same as the first.
+- **Search input** is matched literally: `%` and `_` are escaped before `ILIKE`.
+- **Capacity changes** keep the books balanced: `seats_available` moves by the same delta, and capacity cannot go below the seats already sold (`409`).
+- **Out of scope:** payments (bookings are confirmed immediately, prices are informational), email verification, password reset, and rate limiting of auth endpoints. These are listed in [What I would do next](#what-i-would-do-next).
+
+## Running locally
+
+```bash
+npm install
+node scripts/local-db.mjs &      # Postgres (PGlite/WASM) on :54329, no Docker needed
+export DATABASE_URL="postgres://postgres@127.0.0.1:54329/postgres?sslmode=disable" DB_POOL_MAX=1 \
+       JWT_SECRET=$(openssl rand -hex 32) QUEUE_MODE=inline LOADTEST_SECRET=dev RESEND_API_KEY=re_...
+npm run build && npm start        # build also applies db/schema.sql
+BASE_URL=http://localhost:3000 LOADTEST_SECRET=dev npm test
+```
+
+- `QUEUE_MODE=inline` runs jobs in-process, because there is no Vercel queue locally. Production always uses the queue.
+- The end-to-end tests (`test/e2e.test.mjs`) cover:
+  - signup and login, including case-insensitive email uniqueness and wrong passwords
+  - validation
+  - every role and ownership rule (401/403/404)
+  - booking, idempotent replay, partial availability, sold out and cancellation
+  - capacity shrink rules
+  - update notifications and no-op updates
+  - a concurrent burst that must not oversell
+
+  The same tests run against production with `BASE_URL=https://...`.
+
+## What I would do next
+
+- **One very hot event** (100k+ buyers in seconds): put a Redis/Upstash token counter in front of Postgres, or a virtual waiting room. Then only requests holding a token reach the row lock.
+- **Seat holds with expiry** ("reserved for 10 minutes") once payments exist: `bookings.status = held` plus a delayed queue message that releases unpaid holds.
+- **Rate limiting** on auth and booking endpoints (per IP and per user), and Vercel BotID on booking.
+- **Refresh tokens** plus revocation.
+- **Email verification.**
+- **Dead-letter view** for `failed` emails.
