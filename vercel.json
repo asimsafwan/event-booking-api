@@ -1,0 +1,32 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": [
+    "iad1"
+  ],
+  "functions": {
+    "src/app/api/queues/booking-confirmed/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "queue/v2beta",
+          "topic": "booking-confirmed",
+          "retryAfterSeconds": 30
+        }
+      ]
+    },
+    "src/app/api/queues/event-updated/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "queue/v2beta",
+          "topic": "event-updated",
+          "retryAfterSeconds": 30
+        }
+      ]
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/sweep",
+      "schedule": "0 4 * * *"
+    }
+  ]
+}
