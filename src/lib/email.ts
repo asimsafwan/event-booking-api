@@ -114,7 +114,7 @@ function smtp(): Transporter {
 }
 
 async function smtpSend(mail: OutgoingEmail): Promise<{ id: string }> {
-  const user = process.env.SMTP_USER!;
+  const user = process.env.SMTP_USER!.trim();
   try {
     const info = await smtp().sendMail({
       // Gmail only sends From the account itself (or its verified aliases)
