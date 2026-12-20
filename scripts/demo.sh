@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step-by-step API walkthrough against the live deployment, for the demo.
+# Step-by-step API walkthrough against the live deployment.
 #   INBOX=you@gmail.com ./scripts/demo.sh
 # Customers sign up with + aliases of INBOX, so every email lands in one inbox.
 set -euo pipefail

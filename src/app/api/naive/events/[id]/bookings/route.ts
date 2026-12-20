@@ -9,9 +9,9 @@ import { bookingConfirmationEmail, sendEmail } from "@/lib/email";
 type Ctx = { params: Promise<{ id: string }> };
 
 /**
- * THE BASELINE: kept on purpose so the stress test can compare it with the
- * optimised POST /api/events/:id/bookings. This is the shape of code an LLM
- * typically writes on the first pass, and it is NOT used by anything else.
+ * Baseline: kept on purpose so the stress test can compare it with the
+ * optimised POST /api/events/:id/bookings. It is the straightforward first
+ * version of a booking endpoint, and nothing else uses it.
  *
  * What is wrong with it, and what the load test shows:
  *  1. A brand-new Postgres connection per request, straight to the database

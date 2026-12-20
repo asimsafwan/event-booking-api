@@ -43,7 +43,7 @@ const VERBOSE = args.verbose === "true";
 const STEPWISE = args.stepwise === "true";
 const paint = (text, color) => (process.stdout.isTTY ? `\x1b[${color}m${text}\x1b[0m` : text);
 
-// One row per step: the table to point at in the video.
+// One row per step, printed after the last step.
 function printSummary(rows) {
   if (!rows.length) return;
   const cols = [
