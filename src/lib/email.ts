@@ -1,13 +1,18 @@
 import { Resend } from "resend";
+import nodemailer, { type Transporter } from "nodemailer";
 
-let client: Resend | null = null;
-function resend(): Resend {
-  if (!client) {
-    const key = process.env.RESEND_API_KEY;
-    if (!key) throw new Error("RESEND_API_KEY is not set");
-    client = new Resend(key);
-  }
-  return client;
+/**
+ * Two interchangeable providers:
+ *  - "smtp":   Gmail (or any SMTP server). No domain needed; mail is sent by
+ *              Gmail itself from SMTP_USER, so it lands in inboxes. Used when
+ *              SMTP_PASSWORD is set.
+ *  - "resend": Resend's HTTP API; needs a verified sending domain.
+ * EMAIL_PROVIDER forces one or the other.
+ */
+export function emailProvider(): "smtp" | "resend" {
+  const forced = process.env.EMAIL_PROVIDER;
+  if (forced === "smtp" || forced === "resend") return forced;
+  return process.env.SMTP_PASSWORD ? "smtp" : "resend";
 }
 
 export interface OutgoingEmail {
@@ -15,7 +20,7 @@ export interface OutgoingEmail {
   subject: string;
   html: string;
   text: string;
-  /** Resend de-duplicates sends with the same key for 24h. */
+  /** Resend de-duplicates sends with the same key for 24h (SMTP has no equivalent; email_log covers it). */
   idempotencyKey: string;
 }
 
@@ -29,11 +34,129 @@ export class RetryableEmailError extends Error {
   }
 }
 
-function from(): string {
+/**
+ * Thrown when a batch was only partly sent (SMTP sends one message at a
+ * time). providerIds[i] is set for every email that did go out, so the
+ * caller can mark those sent and a retry does not send them twice.
+ */
+export class PartialBatchError extends Error {
+  constructor(
+    public cause: Error,
+    public providerIds: (string | null)[],
+  ) {
+    super(cause.message);
+  }
+  get retryAfterSeconds() {
+    return this.cause instanceof RetryableEmailError ? this.cause.retryAfterSeconds : 60;
+  }
+}
+
+export async function sendEmail(mail: OutgoingEmail): Promise<{ id: string }> {
+  return emailProvider() === "smtp" ? smtpSend(mail) : resendSend(mail);
+}
+
+/**
+ * Sends up to 100 emails. Resend does it in one HTTP call (batch API), so
+ * notifying 1,000 customers is 10 requests, far below its rate limit. SMTP
+ * reuses one pooled, authenticated connection for the whole batch.
+ *
+ * Returns a provider id per email; null means that one recipient failed
+ * permanently (e.g. the address does not exist) and the rest still went out.
+ * A temporary failure stops the batch with a PartialBatchError so the queue
+ * retries it later.
+ */
+export async function sendEmailBatch(mails: OutgoingEmail[], idempotencyKey: string): Promise<(string | null)[]> {
+  if (mails.length === 0) return [];
+  if (mails.length > 100) throw new Error("Batch limit is 100 emails");
+  if (emailProvider() === "resend") return resendBatch(mails, idempotencyKey);
+
+  const ids: (string | null)[] = mails.map(() => null);
+  for (let i = 0; i < mails.length; i++) {
+    try {
+      ids[i] = (await smtpSend(mails[i])).id;
+    } catch (err) {
+      if (!(err instanceof RetryableEmailError)) {
+        console.error(`[email] permanent failure for one recipient: ${(err as Error).message}`);
+        continue; // record it as failed and keep going
+      }
+      if (ids.every((id) => id === null)) throw err;
+      throw new PartialBatchError(err, ids);
+    }
+  }
+  return ids;
+}
+
+// ---------------------------------------------------------------- SMTP
+
+let transport: Transporter | null = null;
+function smtp(): Transporter {
+  if (!transport) {
+    const user = process.env.SMTP_USER;
+    const pass = process.env.SMTP_PASSWORD;
+    if (!user || !pass) throw new Error("SMTP_USER and SMTP_PASSWORD must be set");
+    transport = nodemailer.createTransport({
+      host: process.env.SMTP_HOST ?? "smtp.gmail.com",
+      port: Number(process.env.SMTP_PORT ?? 465),
+      secure: Number(process.env.SMTP_PORT ?? 465) === 465,
+      auth: { user, pass: pass.replace(/\s+/g, "") }, // Google shows app passwords in groups of 4
+      pool: true, // keep the authenticated connection open between messages
+      maxConnections: 2,
+      connectionTimeout: 10_000,
+      socketTimeout: 20_000,
+    });
+  }
+  return transport;
+}
+
+async function smtpSend(mail: OutgoingEmail): Promise<{ id: string }> {
+  const user = process.env.SMTP_USER!;
+  try {
+    const info = await smtp().sendMail({
+      // Gmail only sends From the account itself (or its verified aliases)
+      from: { name: process.env.EMAIL_FROM_NAME ?? "Event Booking", address: user },
+      to: mail.to,
+      subject: mail.subject,
+      html: mail.html,
+      text: mail.text,
+      headers: { "X-Entity-Ref-ID": mail.idempotencyKey }, // stops Gmail threading unrelated emails
+    });
+    const rejected = info.rejected ?? [];
+    if (rejected.length) throw Object.assign(new Error(`rejected: ${rejected.join(", ")}`), { responseCode: 550 });
+    return { id: info.messageId };
+  } catch (err) {
+    throw classifySmtp(err as Error & { responseCode?: number; code?: string });
+  }
+}
+
+function classifySmtp(err: Error & { responseCode?: number; code?: string }): Error {
+  const code = err.responseCode ?? 0;
+  const msg = `smtp ${code || err.code || "error"}: ${err.message}`;
+  // 4xx = temporary (greylisting, rate limit); no code = network/timeout
+  if (code >= 400 && code < 500) return new RetryableEmailError(msg, 60);
+  // Gmail's sending quota answers 550 5.4.5: retryable, but not soon
+  if (/5\.4\.5|daily user sending limit/i.test(err.message)) return new RetryableEmailError(msg, 3600);
+  if (code === 0) return new RetryableEmailError(msg, 30);
+  if (code === 535) transport = null; // bad credentials: rebuild after the env is fixed
+  return new Error(msg); // 5xx: bad address, auth failure... retrying will not help
+}
+
+// -------------------------------------------------------------- Resend
+
+let resendClient: Resend | null = null;
+function resend(): Resend {
+  if (!resendClient) {
+    const key = process.env.RESEND_API_KEY;
+    if (!key) throw new Error("RESEND_API_KEY is not set");
+    resendClient = new Resend(key);
+  }
+  return resendClient;
+}
+
+function resendFrom(): string {
   return process.env.RESEND_FROM_EMAIL ?? "Event Booking <onboarding@resend.dev>";
 }
 
-function classify(error: { name?: string; message?: string; statusCode?: number | null }): Error {
+function classifyResend(error: { name?: string; message?: string; statusCode?: number | null }): Error {
   const status = error.statusCode ?? 0;
   const msg = `${error.name ?? "resend_error"}: ${error.message ?? "unknown"}`;
   if (status === 429 || error.name === "rate_limit_exceeded") return new RetryableEmailError(msg, 5);
@@ -41,31 +164,21 @@ function classify(error: { name?: string; message?: string; statusCode?: number 
   return new Error(msg); // 4xx: bad address, unverified domain, ... retrying will not help
 }
 
-export async function sendEmail(mail: OutgoingEmail): Promise<{ id: string }> {
+async function resendSend(mail: OutgoingEmail): Promise<{ id: string }> {
   const { data, error } = await resend().emails.send(
-    { from: from(), to: mail.to, subject: mail.subject, html: mail.html, text: mail.text },
+    { from: resendFrom(), to: mail.to, subject: mail.subject, html: mail.html, text: mail.text },
     { idempotencyKey: mail.idempotencyKey },
   );
-  if (error || !data) throw classify(error ?? { message: "no data returned" });
+  if (error || !data) throw classifyResend(error ?? { message: "no data returned" });
   return { id: data.id };
 }
 
-/**
- * Sends up to 100 emails in one HTTP call (Resend's batch API). The event
- * update fan-out uses this, so notifying 1,000 customers is 10 requests
- * instead of 1,000, which keeps it far below the provider's rate limit.
- */
-export async function sendEmailBatch(
-  mails: OutgoingEmail[],
-  idempotencyKey: string,
-): Promise<string[]> {
-  if (mails.length === 0) return [];
-  if (mails.length > 100) throw new Error("Resend batch limit is 100 emails");
+async function resendBatch(mails: OutgoingEmail[], idempotencyKey: string): Promise<string[]> {
   const { data, error } = await resend().batch.send(
-    mails.map((m) => ({ from: from(), to: m.to, subject: m.subject, html: m.html, text: m.text })),
+    mails.map((m) => ({ from: resendFrom(), to: m.to, subject: m.subject, html: m.html, text: m.text })),
     { idempotencyKey },
   );
-  if (error || !data) throw classify(error ?? { message: "no data returned" });
+  if (error || !data) throw classifyResend(error ?? { message: "no data returned" });
   return data.data.map((d) => d.id);
 }
 

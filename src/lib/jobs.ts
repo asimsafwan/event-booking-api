@@ -6,6 +6,7 @@ import {
   eventUpdatedEmail,
   sendEmail,
   sendEmailBatch,
+  PartialBatchError,
   type ChangeLine,
   type OutgoingEmail,
 } from "./email";
@@ -71,6 +72,45 @@ export function enqueueBookingConfirmations(bookingIds: string[]) {
 
 export function enqueueEventUpdated(eventUpdateId: string) {
   return publish(TOPICS.eventUpdated, { eventUpdateId }, `event-updated:${eventUpdateId}`);
+}
+
+// ------------------------------------------------------------------ claims
+
+/** Marks each email sent, or failed where the provider rejected that recipient (null id). */
+async function markSent(keys: string[], providerIds: (string | null)[]) {
+  await query(
+    `UPDATE email_log AS l
+        SET status = CASE WHEN v.pid IS NULL THEN 'failed' ELSE 'sent' END,
+            provider_id = v.pid,
+            error = CASE WHEN v.pid IS NULL THEN 'rejected by the mail provider' END,
+            updated_at = now()
+       FROM unnest($1::text[], $2::text[]) AS v(k, pid)
+      WHERE l.dedupe_key = v.k`,
+    [keys, keys.map((_, i) => providerIds[i] ?? null)],
+  );
+}
+
+/**
+ * Records a chunk that failed to send. If it failed partway (SMTP sends one
+ * email at a time), the emails that did go out are marked 'sent' so the
+ * retry skips them; the rest are marked 'failed' and will be retried.
+ * Returns how many were sent.
+ */
+async function recordChunkFailure(keys: string[], err: unknown): Promise<number> {
+  const partial = err instanceof PartialBatchError ? err.providerIds : [];
+  const sentKeys = keys.filter((_, i) => partial[i]);
+  if (sentKeys.length) {
+    await query(
+      `UPDATE email_log AS l SET status = 'sent', provider_id = v.pid, error = NULL, updated_at = now()
+         FROM unnest($1::text[], $2::text[]) AS v(k, pid) WHERE l.dedupe_key = v.k`,
+      [sentKeys, partial.filter(Boolean)],
+    );
+  }
+  await query(
+    `UPDATE email_log SET status = 'failed', error = $2, updated_at = now() WHERE dedupe_key = ANY($1::text[])`,
+    [keys.filter((_, i) => !partial[i]), (err as Error).message],
+  );
+  return sentKeys.length;
 }
 
 // ------------------------------------------------- Task 1: confirmation
@@ -161,19 +201,11 @@ export async function processBookingConfirmation(msg: BookingConfirmedMessage) {
               mails,
               `booking_confirmation:batch:${createHash("sha256").update(chunk.map((b) => b.id).sort().join(",")).digest("hex").slice(0, 32)}`,
             );
-      await query(
-        `UPDATE email_log AS l SET status = 'sent', provider_id = v.pid, error = NULL, updated_at = now()
-           FROM unnest($1::text[], $2::text[]) AS v(k, pid)
-          WHERE l.dedupe_key = v.k`,
-        [chunk.map(keyOf), chunk.map((_, j) => providerIds[j] ?? null)],
-      );
-      result.sent += chunk.length;
+      await markSent(chunk.map(keyOf), providerIds);
+      result.sent += providerIds.filter(Boolean).length;
     } catch (err) {
-      await query(
-        `UPDATE email_log SET status = 'failed', error = $2, updated_at = now() WHERE dedupe_key = ANY($1::text[])`,
-        [chunk.map(keyOf), (err as Error).message],
-      );
-      throw err; // let the queue's retry policy decide; sent chunks are skipped next time
+      result.sent += await recordChunkFailure(chunk.map(keyOf), err);
+      throw err; // let the queue's retry policy decide; sent emails are skipped next time
     }
   }
   return result;
@@ -274,20 +306,11 @@ export async function processEventUpdated({ eventUpdateId }: EventUpdatedMessage
         .slice(0, 32)}`;
       try {
         const ids = await sendEmailBatch(mails, batchKey);
-        await query(
-          `UPDATE email_log AS l SET status = 'sent', provider_id = v.pid, error = NULL, updated_at = now()
-             FROM unnest($1::text[], $2::text[]) AS v(k, pid)
-            WHERE l.dedupe_key = v.k`,
-          [chunk.map(keyOf), chunk.map((_, j) => ids[j] ?? null)],
-        );
-        sent += chunk.length;
+        await markSent(chunk.map(keyOf), ids);
+        sent += ids.filter(Boolean).length;
       } catch (err) {
-        await query(
-          `UPDATE email_log SET status = 'failed', error = $2, updated_at = now()
-            WHERE dedupe_key = ANY($1::text[])`,
-          [chunk.map(keyOf), (err as Error).message],
-        );
-        throw err; // retry the message; already-sent chunks are skipped next time
+        sent += await recordChunkFailure(chunk.map(keyOf), err);
+        throw err; // retry the message; already-sent emails are skipped next time
       }
     }
 

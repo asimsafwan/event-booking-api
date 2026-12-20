@@ -3,7 +3,7 @@
 Backend APIs for an event booking system. Organizers create and manage events; customers browse them and book tickets. Booking confirmations and event-change notices are sent as real emails by background jobs on a durable queue.
 
 - **Live:** `https://<deployment-url>` (endpoint index at `/`)
-- **Stack:** Next.js 16 route handlers on Vercel (Node.js, Fluid Compute) · Neon Postgres · Vercel Queues · Resend
+- **Stack:** Next.js 16 route handlers on Vercel (Node.js, Fluid Compute) · Neon Postgres · Vercel Queues · Gmail SMTP (Resend supported)
 
 ---
 
@@ -175,18 +175,19 @@ The batched strategy (`src/lib/booking.ts`) removes the bottleneck:
 ```
 POST /bookings ─commit─▶ response 201 ─after()─▶ send("booking-confirmed", {bookingId})
                                                           │
-                                   Vercel Queues ─push─▶ /api/queues/booking-confirmed ─▶ Resend
+                                   Vercel Queues ─push─▶ /api/queues/booking-confirmed ─▶ email
 PATCH /events/:id ─commit (event + event_updates row)─▶ 200 ─after()─▶ send("event-updated", {eventUpdateId})
-                                   Vercel Queues ─push─▶ /api/queues/event-updated ─▶ Resend batch API
+                                   Vercel Queues ─push─▶ /api/queues/event-updated ─▶ email, in batches
 ```
 
-**Task 1: booking confirmation.** A real email through Resend, with the event, date, venue, ticket count, total and booking id.
+**Task 1: booking confirmation.** A real email with the event, date, venue, ticket count, total and booking id. Bookings made in one batched statement are confirmed by **one** queue message. The consumer loads them with one query and claims their emails with one more, so a burst of bookings does not turn into a burst of database connections from the email jobs.
 
 **Task 2: event update notification.** On any real change (no-op patches send nothing) or a cancellation:
 
 - An `event_updates` row stores the field-by-field diff.
 - The consumer pages through every customer holding a confirmed booking, 500 at a time, so memory stays flat however many people booked.
-- Each customer gets a "was → now" email. The emails go out through **Resend's batch API, 100 per HTTP call**, so 1,000 customers cost 10 requests, not 1,000.
+- Each customer gets a "was → now" email, sent in chunks of 100: one HTTP call per chunk with Resend's batch API, or one pooled, authenticated connection with SMTP.
+- One bad address does not hold up the rest of a chunk. It is marked `failed` and the others still go out.
 
 **Reliability:**
 
@@ -194,7 +195,8 @@ PATCH /events/:id ─commit (event + event_updates row)─▶ 200 ─after()─�
 - **Exactly-once emails on an at-least-once queue:**
   - Before sending, the consumer claims a row in `email_log` under a unique `dedupe_key` (`booking_confirmation:<id>`, `event_updated:<update>:<user>`).
   - A redelivered message finds the row already `sent` and does nothing.
-  - Resend's own `Idempotency-Key` covers the narrow gap where the email went out but the `sent` update did not.
+  - If a chunk fails partway, the emails that did go out are marked `sent` before the retry, so the retry does not send them again.
+  - With Resend, its own `Idempotency-Key` also covers the narrow gap where an email went out but the `sent` update did not. SMTP has no equivalent, so that gap (a crash between sending and recording) is the one way a customer could get a duplicate.
 - **Retries:**
   - Rate limits (429) and provider errors (5xx) retry after the provider's hint, plus jitter.
   - Other errors back off exponentially from 10 s up to 10 min.
@@ -244,7 +246,10 @@ LOADTEST_SECRET=... node scripts/loadtest.mjs --base $BASE --impl both --users 1
 - **Raw SQL with `pg`, not an ORM.** The key correctness property, atomic seat decrement in one statement, is clearest and fastest as hand-written SQL. Every query is parameterised.
 - **Postgres, not Redis, for seat inventory.** A Redis `DECR` counter is faster, but it becomes a second source of truth that has to be reconciled with the bookings table. One conditional `UPDATE` in Postgres is correct by construction and fast enough (see results). Redis is the next step if one hot event needs more throughput (see below).
 - **Vercel Queues, not BullMQ or Redis.** BullMQ needs a long-running worker process and a Redis instance. Vercel Queues is managed and durable, and pushes to serverless consumers that scale to zero. Being in public beta is the main risk; the outbox sweeper covers lost publishes.
-- **Resend.** Simple API, batch sends of up to 100 emails, native idempotency keys, and a verified sending domain I already had.
+- **Email: Gmail SMTP, with Resend as a drop-in alternative** (`src/lib/email.ts`).
+  - Gmail SMTP needs no domain. Gmail sends the mail itself, so it reaches inboxes, and its ~500 emails a day is plenty for this demo.
+  - Resend has a better API (batch sends, idempotency keys) but needs a verified sending domain.
+  - The provider is picked by environment variables (`SMTP_PASSWORD` set → SMTP, or `EMAIL_PROVIDER` to force one), so switching providers needs no code change.
 - **Validation with Zod** at every boundary. Unknown fields on `PATCH` are rejected (`.strict()`), so typos do not silently do nothing.
 - **Keyset pagination** on event listing (`(starts_at, id)` cursor), so deep pages cost the same as the first.
 - **Search input** is matched literally: `%` and `_` are escaped before `ILIKE`.

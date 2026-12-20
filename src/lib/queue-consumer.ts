@@ -1,4 +1,4 @@
-import { RetryableEmailError } from "./email";
+import { PartialBatchError, RetryableEmailError } from "./email";
 
 const MAX_DELIVERIES = 8;
 
@@ -15,7 +15,7 @@ export function retryPolicy(error: unknown, metadata: { deliveryCount: number; m
     `[queue] ${metadata.topicName} ${metadata.messageId} delivery ${metadata.deliveryCount} failed: ${message}`,
   );
   if (metadata.deliveryCount >= MAX_DELIVERIES) return { acknowledge: true as const };
-  if (error instanceof RetryableEmailError) {
+  if (error instanceof RetryableEmailError || error instanceof PartialBatchError) {
     // jitter spreads a burst of rate-limited messages out instead of retrying in lockstep
     return { afterSeconds: error.retryAfterSeconds + Math.floor(Math.random() * 10) };
   }
