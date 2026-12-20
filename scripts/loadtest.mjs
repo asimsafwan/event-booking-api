@@ -16,10 +16,10 @@
  * A request counts as DROPPED if it got a 5xx, a timeout or a network error.
  * A 409 "sold out" is a correct answer, not a failure.
  *
- * Env: LOADTEST_SECRET (must match the deployment's).
+ * Env: LOADTEST_SECRET (must match the deployment's), read from .env.loadtest if not set.
  */
 import { Agent, fetch } from "undici";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { lookup as dnsLookup } from "node:dns";
 import { createInterface } from "node:readline/promises";
 
@@ -67,9 +67,12 @@ function printSummary(rows) {
   });
 }
 const CAPACITY_RATIO = Number(args["capacity-ratio"] ?? 0.5);
+// Read LOADTEST_SECRET from .env.loadtest (next to this repo's package.json) when it isn't already set.
+const envFile = new URL("../.env.loadtest", import.meta.url);
+if (!process.env.LOADTEST_SECRET && existsSync(envFile)) process.loadEnvFile(envFile);
 const SECRET = process.env.LOADTEST_SECRET;
 if (!SECRET) {
-  console.error("Set LOADTEST_SECRET");
+  console.error("LOADTEST_SECRET is not set. Put it in .env.loadtest or export it.");
   process.exit(1);
 }
 
