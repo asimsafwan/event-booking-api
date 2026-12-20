@@ -4,6 +4,7 @@
  *
  *   node scripts/loadtest.mjs --base https://<app> --impl naive --users 100,200,400
  *   node scripts/loadtest.mjs --base https://<app> --impl both  --users 250,500,1000,2000
+ *   add --verbose for server/db/pool timings and batch sizes on every step
  *
  * For every step it creates a fresh event with capacity = users / 2 (so
  * exactly half the requests should succeed and half should get a clean
@@ -36,6 +37,32 @@ const IMPLS = String(ALIASES[args.impl] ?? args.impl ?? "batched")
   .map((i) => ALIASES[i] ?? i);
 const STEPS = String(args.users ?? "100").split(",").map(Number);
 const TIMEOUT_MS = Number(args.timeout ?? 30_000);
+const VERBOSE = args.verbose === "true";
+const paint = (text, color) => (process.stdout.isTTY ? `\x1b[${color}m${text}\x1b[0m` : text);
+
+// One row per step: the table to point at in the video.
+function printSummary(rows) {
+  if (!rows.length) return;
+  const cols = [
+    ["impl", (r) => r.impl],
+    ["users", (r) => r.users],
+    ["sold/seats", (r) => `${r.seats_booked}/${r.capacity}`],
+    ["oversold", (r) => r.oversold_by],
+    ["dropped", (r) => (r.dropped ? `${r.dropped} (${r.dropped_pct}%)` : 0)],
+    ["p50 ms", (r) => r.p50_ms],
+    ["p95 ms", (r) => r.p95_ms],
+    ["server p50", (r) => r.server_p50_ms],
+    ["req/s", (r) => r.throughput_rps],
+  ];
+  const cells = rows.map((r) => cols.map(([, f]) => String(f(r))));
+  const widths = cols.map(([h], i) => Math.max(h.length, ...cells.map((c) => c[i].length)));
+  const line = (vals) => vals.map((v, i) => (i < 2 ? v.padEnd(widths[i]) : v.padStart(widths[i]))).join("  ");
+  console.log(`\n${line(cols.map(([h]) => h))}\n${widths.map((w) => "-".repeat(w)).join("  ")}`);
+  rows.forEach((r, i) => {
+    const bad = r.dropped > 0 || r.oversold_by > 0;
+    console.log(paint(line(cells[i]), bad ? 31 : 32));
+  });
+}
 const CAPACITY_RATIO = Number(args["capacity-ratio"] ?? 0.5);
 const SECRET = process.env.LOADTEST_SECRET;
 if (!SECRET) {
@@ -197,10 +224,16 @@ for (const users of STEPS) {
       const verdict =
         r.dropped === 0 && r.oversold_by === 0 ? "OK" :
         [r.dropped ? `${r.dropped} DROPPED (${r.dropped_pct}%)` : "", r.oversold_by ? `OVERSOLD by ${r.oversold_by}` : ""].filter(Boolean).join(", ");
-      console.log(
-        `${verdict.padEnd(34)} booked ${r.seats_booked}/${r.capacity}  201=${r.created} 409=${r.sold_out}  p50 ${r.p50_ms}ms p95 ${r.p95_ms}ms p99 ${r.p99_ms}ms  ${r.throughput_rps} req/s | server p50/p95 ${r.server_p50_ms}/${r.server_p95_ms}ms, db ${r.db_p50_ms}/${r.db_p95_ms}ms (pool wait ${r.pool_wait_p50_ms}/${r.pool_wait_p95_ms}ms)${r.batch_avg ? ` batch avg ${r.batch_avg} max ${r.batch_max}` : ""}`,
-      );
-      for (const [msg, n] of Object.entries(r.errors)) console.log(`            ${String(n).padStart(5)} x ${msg}`);
+      if (VERBOSE) {
+        console.log(
+          `${verdict.padEnd(34)} booked ${r.seats_booked}/${r.capacity}  201=${r.created} 409=${r.sold_out}  p50 ${r.p50_ms}ms p95 ${r.p95_ms}ms p99 ${r.p99_ms}ms  ${r.throughput_rps} req/s | server p50/p95 ${r.server_p50_ms}/${r.server_p95_ms}ms, db ${r.db_p50_ms}/${r.db_p95_ms}ms (pool wait ${r.pool_wait_p50_ms}/${r.pool_wait_p95_ms}ms)${r.batch_avg ? ` batch avg ${r.batch_avg} max ${r.batch_max}` : ""}`,
+        );
+      } else {
+        // Short enough to read on a screen recording.
+        console.log(`${paint(verdict.padEnd(32), verdict === "OK" ? 32 : 31)} seats sold ${r.seats_booked}/${r.capacity}`);
+      }
+      for (const [msg, n] of Object.entries(r.errors).slice(0, VERBOSE ? 5 : 1))
+        console.log(`            ${String(n).padStart(5)} x ${VERBOSE ? msg : msg.slice(0, 90)}`);
     } catch (err) {
       console.log(`setup failed: ${err.message} ${err.cause?.code ?? ""} ${err.cause?.message ?? ""}`);
     }
@@ -211,5 +244,6 @@ for (const users of STEPS) {
 mkdirSync("loadtest-results", { recursive: true });
 const file = `loadtest-results/${new Date().toISOString().replace(/[:.]/g, "-")}-${IMPLS.join("+")}.json`;
 writeFileSync(file, JSON.stringify({ base: BASE, at: new Date().toISOString(), results }, null, 2));
+printSummary(results);
 console.log(`\nSaved ${file}`);
 await agent.close();
