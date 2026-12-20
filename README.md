@@ -2,7 +2,8 @@
 
 Backend APIs for an event booking system. Organizers create and manage events; customers browse them and book tickets. Booking confirmations and event-change notices are sent as real emails by background jobs on a durable queue.
 
-- **Live:** `https://<deployment-url>` (endpoint index at `/`)
+- **Live:** https://event-booking-api-roan.vercel.app (endpoint index at `/`, health at `/api/health`)
+- **Try it:** import [`postman/event-booking-api.postman_collection.json`](postman/event-booking-api.postman_collection.json) into Postman, set `inbox` to your email, and send the requests in order. Each one saves the tokens and ids the next needs. Or run `INBOX=you@example.com ./scripts/demo.sh` for the same walkthrough with curl.
 - **Stack:** Next.js 16 route handlers on Vercel (Node.js, Fluid Compute) · Neon Postgres · Vercel Queues · Gmail SMTP (Resend supported)
 
 ---
@@ -25,7 +26,7 @@ Backend APIs for an event booking system. Organizers create and manage events; c
 ## Quick start
 
 ```bash
-BASE=https://<deployment-url>
+BASE=https://event-booking-api-roan.vercel.app
 
 # 1. an organizer creates an event
 ORG=$(curl -s $BASE/api/auth/signup -H 'content-type: application/json' \
@@ -218,6 +219,7 @@ PATCH /events/:id ─commit (event + event_updates row)─▶ 200 ─after()─�
 
 ```bash
 LOADTEST_SECRET=... node scripts/loadtest.mjs --base $BASE --impl naive,atomic,batched --users 1000,2000,3000
+# --stepwise waits for Enter between steps; --verbose prints server/db/pool timings per step
 ```
 
 - `/api/loadtest/setup` creates the event and N synthetic customers in one bulk insert and returns their tokens, so setup does not distort the measurement.
@@ -228,6 +230,28 @@ LOADTEST_SECRET=... node scripts/loadtest.mjs --base $BASE --impl naive,atomic,b
 ### Results
 
 Production deployment, functions in `iad1`, Neon Postgres in the same region. Raw data is in `loadtest-results/`. "Server" is the handler's own time from `Server-Timing`.
+
+**Final runs (2026-12-20, Neon 1–2 CU): the numbers shown in the demo video**
+
+Same scenario, run step by step. The naive ramp was run twice and found the same breaking point both times.
+
+| Users | Naive: dropped | Naive: oversold | Batched (final): dropped | Batched: oversold | Batched: server p50 | Batched: req/s |
+|---|---|---|---|---|---|---|
+| 1000 | 0 | 500 | | | | |
+| 1500 | 0 | 750 | | | | |
+| 2000 | 0 | 1000 | | | | |
+| 2500 | **17–52 (0.7–2.1%)** | ~1200 | | | | |
+| 3000 | **405–443 (~14%)** | ~1100 | 0 | 0 | 162 ms | 814 |
+| 3500 | **872 (24.9%)** | 879 | | | | |
+| 4000 | **1195–1248 (~31%)** | ~800 | 0 | 0 | 203 ms | 1041 |
+| 5000 | | | 0 | 0 | 154 ms | 1076 |
+| 7500 | | | **0** | **0** | **151 ms** | **1532** |
+
+- **Naive breaking point: about 2,500 simultaneous users.** Nothing is dropped up to 2,000. From 2,500 the database refuses new connections ("Too many database connection attempts are currently ongoing") and the share of dropped requests climbs steeply. It oversells at every load, including the lowest.
+- **Final (batched): 7,500 simultaneous users** with zero dropped, zero oversold and exactly `capacity` seats sold. That is **3× the naive breaking point**, and correct at every step. The limit above that was the load generator: 10,000 connections from one IP triggered Vercel's DDoS protection.
+- Raw data: `loadtest-results/2026-12-20T07-49-32-618Z-naive.json`, `…T08-36-14-230Z-naive.json`, `…T07-51-28-775Z-batched.json`.
+
+How I got there, in two earlier rounds:
 
 **Round 1: the smallest database (Neon 0.25 CU, 1 GB RAM, `max_connections` 112)**
 
@@ -257,7 +281,7 @@ Production deployment, functions in `iad1`, Neon Postgres in the same region. Ra
 
 **What the numbers say**
 
-1. **Naive is wrong at any load and breaks under load.** It oversells from the very first test: every request "succeeds", even after the event is full. It also drops requests once its per-request connections exceed what the database will accept: from 400 users on the small database, and from 3000 on the bigger one.
+1. **Naive is wrong at any load and breaks under load.** It oversells from the very first test: every request "succeeds", even after the event is full. It also drops requests once its per-request connections exceed what the database will accept: from 400 users on the small database, and from about 2,500 on the bigger one (final runs).
 2. **Atomic fixes correctness completely.** It had zero overselling and essentially zero drops up to 7,500 simultaneous users. But sampling `pg_stat_activity` showed the top waits were `Lock:transactionid`, `LWLock:LockManager` and `IPC:SyncRep`: every booking queues on **the one event row's lock** and holds it until its commit is replicated. Server time therefore grows with load (p50 2.8 s at 7,500), and throughput falls from ~900 to ~270 req/s.
 3. **Batched removes that bottleneck.** One lock and one commit cover a whole batch (up to 69 bookings per statement observed), so the lock queue is at most one statement per instance. At 7,500 users it was **7× faster at the median (397 vs 2829 ms), 3.7× faster at p95, and handled 3.9× the throughput**, with zero failures.
 4. **Batching does not help a cold, lightly loaded system.** At 1000–2000 users, on freshly started instances, it was slower than atomic: a request can wait behind its instance's previous batch while batches are still small. It earns its keep exactly when the lock is contended.
