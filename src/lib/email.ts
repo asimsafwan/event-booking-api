@@ -96,7 +96,7 @@ export async function sendEmailBatch(mails: OutgoingEmail[], idempotencyKey: str
 let transport: Transporter | null = null;
 function smtp(): Transporter {
   if (!transport) {
-    const user = process.env.SMTP_USER;
+    const user = process.env.SMTP_USER?.trim();
     const pass = process.env.SMTP_PASSWORD;
     if (!user || !pass) throw new Error("SMTP_USER and SMTP_PASSWORD must be set");
     transport = nodemailer.createTransport({
